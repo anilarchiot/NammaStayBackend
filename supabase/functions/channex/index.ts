@@ -140,8 +140,8 @@ async function pruneDeleted(propertyId: string, cxProp: string) {
 }
 
 // Nights NammaStay would send (cx_ari), limited to rooms / plans that exist in the linked Channex property.
-async function nightsFor(propertyId: string, cxProp: string) {
-  const { data, error } = await admin.rpc("cx_ari", { p_property: propertyId, p_days: 500 });
+async function nightsFor(propertyId: string, cxProp: string, days = 500) {
+  const { data, error } = await admin.rpc("cx_ari", { p_property: propertyId, p_days: Math.min(500, Math.max(1, days)) });
   if (error) throw new Error(error.message);
   // Rooms mapped to a different / deleted Channex property make Channex answer "Not found room_type": send only what exists there.
   const { rooms, plans } = await channexPlans(cxProp);
@@ -168,9 +168,13 @@ async function push(propertyId: string, cxProp: string, opts: { prune?: boolean 
 }
 
 // ONE availability call for the given room nights ("<cx_room_type_id>|<YYYY-MM-DD>"): current values from cx_ari, nothing else.
-async function pushRoomNights(propertyId: string, cxProp: string, touched: Set<string>) {
+async function pushRoomNights(propertyId: string, cxProp: string, touched: Set<string>, days = 500) {
   if (!touched.size) return { availability_updates: 0, task_ids: { availability: [] as string[] }, warnings: [] as string[], values: [] as unknown[] };
-  const values = availabilityDelta(cxProp, await nightsFor(propertyId, cxProp), touched);
+  const values = availabilityDelta(cxProp, await nightsFor(propertyId, cxProp, days), touched);
+  if (!values.length) {                                          // keys didn't match cx_ari (shouldn't happen) — don't pretend we posted
+    return { availability_updates: 0, task_ids: { availability: [] as string[] },
+      warnings: ["The changed nights were not in the availability window. Tap Sync now on OTA sync."], values: [] as unknown[] };
+  }
   const a = await post("/availability", values, cxProp);
   await admin.rpc("cx_mark", { p_property: propertyId, p_kind: "push", p_error: warnText(a.warnings) });
   return { availability_updates: values.length, task_ids: { availability: a.task_ids }, warnings: a.warnings, values };
@@ -181,16 +185,27 @@ async function pushRoomNights(propertyId: string, cxProp: string, touched: Set<s
 async function pushBookingChange(propertyId: string, cxProp: string, tz: string,
   now: { bed_id: string; check_in_at: string; check_out_at: string } | null,
   before: { bed_id?: string; check_in_at?: string; check_out_at?: string } | null) {
-  const { data: maps } = await admin.from("channex_room_map").select("bed_ids, cx_room_type_id").eq("property_id", propertyId);
+  const { data: maps } = await admin.from("channex_room_map").select("bed_ids, cx_room_type_id, room_id").eq("property_id", propertyId);
   const roomOfBed = new Map<string, string>();
   for (const m of maps || []) for (const b of m.bed_ids || []) if (m.cx_room_type_id) roomOfBed.set(b, m.cx_room_type_id);
   const touched = new Set<string>();
+  const unmapped: string[] = [];
   for (const st of [now, before]) {
     if (!st?.bed_id || !st.check_in_at || !st.check_out_at) continue;
-    const room = roomOfBed.get(st.bed_id); if (!room) continue;
+    const room = roomOfBed.get(st.bed_id);
+    if (!room) { unmapped.push(st.bed_id); continue; }
     for (const d of stayNights(localDate(tz, st.check_in_at), localDate(tz, st.check_out_at))) touched.add(room + "|" + d);
   }
-  return pushRoomNights(propertyId, cxProp, touched);
+  if (!touched.size) {
+    return { availability_updates: 0, task_ids: { availability: [] as string[] }, warnings: [] as string[], values: [] as unknown[],
+      unmapped: true, warning: "This bed isn’t linked on the channel manager. On OTA sync, tap Update rooms, then save the booking again." };
+  }
+  const today = localDate(tz);
+  let max = today;
+  for (const k of touched) { const d = k.split("|")[1]; if (d > max) max = d; }
+  const days = Math.min(500, Math.max(2, Math.round((Date.parse(max + "T00:00:00Z") - Date.parse(today + "T00:00:00Z")) / 864e5) + 2));
+  const r = await pushRoomNights(propertyId, cxProp, touched, days);
+  return unmapped.length ? { ...r, warning: "One of the beds isn’t in the channel-manager map. Tap Update rooms so availability counts stay exact." } : r;
 }
 
 // Booking-driven delta: availability only, only for the nights of bookings changed since the last push (one call).

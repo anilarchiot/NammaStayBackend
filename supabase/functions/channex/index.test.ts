@@ -251,3 +251,12 @@ Deno.test("Sync now still pushes when pulling OTA bookings fails (it used to abo
     assertEquals(ari().map((c) => c.path), ["/availability", "/restrictions"]);
   } finally { globalThis.fetch = real; }
 });
+
+Deno.test("booking_changed: a bed not in channex_room_map is reported as unmapped, nothing sent", async () => {
+  reset(); state.link = typeof LINK !== "undefined" ? LINK : { cx_property_id: P, enabled: true };
+  state.bookings = [{ id: BOOKING, bed_id: "99999999-9999-4999-8999-999999999999", check_in_at: "2027-11-21T08:30:00Z", check_out_at: "2027-11-22T05:30:00Z" }];
+  const r = await (await changed()).json();
+  assertEquals(r.ok, true);
+  assertEquals(r.unmapped, true);
+  assertEquals(ari().length, 0);
+});
