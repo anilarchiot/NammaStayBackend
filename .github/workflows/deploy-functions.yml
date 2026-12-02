@@ -36,9 +36,9 @@ jobs:
       - name: Deploy functions
         run: |
           if [ "$DEPLOY_FUNCTION" = "connect" ]; then
-            supabase functions deploy connect --project-ref "$PROJECT_ID" --no-verify-jwt
+            supabase functions deploy connect --project-ref "$PROJECT_ID" --no-verify-jwt --yes
           else
             for fn in notify-booking notify-lead purge-id-docs ical ota-sync razorpay billing-reminders channex api connect; do
-              supabase functions deploy "$fn" --project-ref "$PROJECT_ID" --no-verify-jwt
+              supabase functions deploy "$fn" --project-ref "$PROJECT_ID" --no-verify-jwt --yes
             done
           fi
