@@ -1,7 +1,10 @@
 // NammaStay · channex — two-way channel manager through Channex (white-label API)
 //   POST {action:"setup", property_id, cx_property_id?}  owner/manager → create/link Channex property, room types, rate plans; first full push
 //   POST {action:"full_sync", property_id}               owner/manager → Full sync: exactly 2 Channex calls (500 days availability, 500 days rates & restrictions)
-//   POST {action:"sync",  property_id}                   owner/manager → pull OTA bookings + full sync (kept for older screens)
+//   POST {action:"sync",  property_id}                   owner/manager → the "Sync now" button: full sync (2 calls, same as full_sync), then a best-effort OTA bookings check
+//   POST {action:"booking_changed", property_id, booking_id, before?:{bed_id,check_in_at,check_out_at}}
+//                                                        owner/manager/front desk (anyone who can see the booking) → ONE availability call for the room nights of a booking that was
+//                                                        just created / edited / cancelled: the nights it covers now AND the nights it covered before (`before`)
 //   POST {action:"pull", property_id}                    owner/manager → check Channex for new / changed bookings only
 //   POST {action:"plans", property_id}                   owner/manager → room types and rate plans as they are in Channex
 //   POST {action:"restrictions", property_id, rows}      owner/manager → ONE Channex call with only the changed rate / min stay / stop sell values (ari.ts)
@@ -164,6 +167,32 @@ async function push(propertyId: string, cxProp: string, opts: { prune?: boolean 
     task_ids: { availability: a.task_ids, restrictions: r.task_ids }, warnings };
 }
 
+// ONE availability call for the given room nights ("<cx_room_type_id>|<YYYY-MM-DD>"): current values from cx_ari, nothing else.
+async function pushRoomNights(propertyId: string, cxProp: string, touched: Set<string>) {
+  if (!touched.size) return { availability_updates: 0, task_ids: { availability: [] as string[] }, warnings: [] as string[], values: [] as unknown[] };
+  const values = availabilityDelta(cxProp, await nightsFor(propertyId, cxProp), touched);
+  const a = await post("/availability", values, cxProp);
+  await admin.rpc("cx_mark", { p_property: propertyId, p_kind: "push", p_error: warnText(a.warnings) });
+  return { availability_updates: values.length, task_ids: { availability: a.task_ids }, warnings: a.warnings, values };
+}
+
+// A booking was created / edited / cancelled in the owner UI: re-send availability for the nights it covers now and the nights it
+// covered before (an edit that moves dates must free the old nights too). Beds that Channex doesn't sell are ignored.
+async function pushBookingChange(propertyId: string, cxProp: string, tz: string,
+  now: { bed_id: string; check_in_at: string; check_out_at: string } | null,
+  before: { bed_id?: string; check_in_at?: string; check_out_at?: string } | null) {
+  const { data: maps } = await admin.from("channex_room_map").select("bed_ids, cx_room_type_id").eq("property_id", propertyId);
+  const roomOfBed = new Map<string, string>();
+  for (const m of maps || []) for (const b of m.bed_ids || []) if (m.cx_room_type_id) roomOfBed.set(b, m.cx_room_type_id);
+  const touched = new Set<string>();
+  for (const st of [now, before]) {
+    if (!st?.bed_id || !st.check_in_at || !st.check_out_at) continue;
+    const room = roomOfBed.get(st.bed_id); if (!room) continue;
+    for (const d of stayNights(localDate(tz, st.check_in_at), localDate(tz, st.check_out_at))) touched.add(room + "|" + d);
+  }
+  return pushRoomNights(propertyId, cxProp, touched);
+}
+
 // Booking-driven delta: availability only, only for the nights of bookings changed since the last push (one call).
 // Returns null when the change can't be pinned to bookings (rate rules, beds, blocks, deleted bookings) → caller full-syncs.
 async function pushBookingDelta(propertyId: string, cxProp: string, since: string | null, tz: string) {
@@ -219,7 +248,8 @@ async function pull(cxProp?: string) {
       try { p_rev = revisionForImport(rev); } catch (e) { problems.push(e instanceof Error ? e.message : String(e)); continue; }
       const { data: r, error } = await admin.rpc("cx_import", { p_property: pid, p_rev });
       if (error) { problems.push(error.message); continue; }           // not saved → don't ack; Channex will send it again
-      await cx(`/booking_revisions/${p_rev.revision_id}/ack`, { method: "POST" });
+      try { await cx(`/booking_revisions/${p_rev.revision_id}/ack`, { method: "POST" }); }
+      catch (e) { problems.push(`Could not acknowledge booking revision ${p_rev.revision_id}: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300)); continue; }   // one bad ack must not stop the rest
       saved++; acked.push({ booking_id: p_rev.booking_id, revision_id: p_rev.revision_id, status: String(a.status || "") });
       if (r?.problem) problems.push(r.problem);
     }
@@ -283,6 +313,33 @@ Deno.serve(async (req) => {
       return json({ ok: true, live: CX.includes("app.channex.io"), properties: (r.data || []).map((p: { id: string; attributes?: { title?: string } }) => ({ id: p.id, title: p.attributes?.title || "" })) });
     } catch (e) { return json({ error: e instanceof Error ? e.message : String(e) }, 400); }
   }
+  if (body.action === "booking_changed") {                                              // booking saved in the app → push its nights now
+    try {
+      if (!isUuid(body.property_id)) return json({ error: "Invalid property." }, 400);
+      const { data: link } = await admin.from("channex_links").select("cx_property_id, enabled").eq("property_id", body.property_id).maybeSingle();
+      if (!link?.cx_property_id || !link.enabled) return json({ ok: true, skipped: "Channel manager not connected." });
+      // Allowed: owner / manager of the property, or anyone who can see this booking (RLS) — front desk saves bookings too.
+      const { error: notOwnerManager } = await user.rpc("cx_status", { p_property: body.property_id });
+      let visible = false;
+      if (isUuid(body.booking_id)) {
+        const { data: seen } = await user.from("bookings").select("id").eq("id", body.booking_id).eq("property_id", body.property_id).maybeSingle();
+        visible = !!seen;
+      }
+      if (notOwnerManager && !visible) return json({ error: "Not allowed." }, 403);
+      let current: { bed_id: string; check_in_at: string; check_out_at: string } | null = null;   // null when the booking was deleted
+      if (isUuid(body.booking_id)) {
+        const { data: row } = await admin.from("bookings").select("bed_id, check_in_at, check_out_at, property_id").eq("id", body.booking_id).maybeSingle();
+        if (row && row.property_id === body.property_id) current = row;
+      }
+      const { data: prop } = await admin.from("properties").select("timezone").eq("id", body.property_id).maybeSingle();
+      const r = await pushBookingChange(body.property_id, link.cx_property_id, prop?.timezone || "Asia/Kolkata", current, body.before ?? null);
+      return json({ ok: true, ...r });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await admin.rpc("cx_mark", { p_property: body.property_id, p_kind: "push", p_error: msg });
+      return json({ error: msg }, 400);
+    }
+  }
   const { error: roleErr } = await user.rpc("cx_status", { p_property: body.property_id });     // owner / manager only
   if (roleErr) return json({ error: roleErr.message }, 403);
   try {
@@ -297,11 +354,12 @@ Deno.serve(async (req) => {
     if (body.action === "full_sync") {                                 // the Full sync button: exactly 2 calls, nothing else
       return json({ ok: true, ...(await push(body.property_id, cxProp, { prune: false })) });
     }
-    if (body.action === "sync") {
-      const pulled = await pull(cxProp);
-      await admin.rpc("cx_mark", { p_property: body.property_id, p_kind: "pull", p_error: null });
-      const pushed = await push(body.property_id, cxProp);
-      return json({ ok: true, ...pulled, ...pushed });
+    if (body.action === "sync") {                                      // "Sync now" on the OTA page: the 2-call full sync FIRST, then a best-effort bookings check
+      const pushed = await push(body.property_id, cxProp, { prune: false });   // never deletes Channex rooms / plans from a button press
+      let pulled: { saved: number; problems: string[] } = { saved: 0, problems: [] };
+      try { pulled = await pull(cxProp); await admin.rpc("cx_mark", { p_property: body.property_id, p_kind: "pull", p_error: null }); }
+      catch (e) { pulled = { saved: 0, problems: [`Bookings check failed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300)] }; }
+      return json({ ok: true, saved: pulled.saved, problems: pulled.problems, ...pushed });
     }
     if (body.action === "plans") return json({ ok: true, cx_property_id: cxProp, ...(await channexPlans(cxProp)) });
     if (body.action === "pull") {

@@ -49,10 +49,11 @@ globalThis.fetch = (async (input: Request | URL | string, init?: RequestInit) =>
   if (m) {
     rpcs.push({ method: "RPC", path: m[1], body });
     const fake: Record<string, unknown> = {
-      _cx_key: null, cx_status: {}, cx_mark: null, cx_ari: nights(), cx_property_for: PROP, cx_import: { booking_ids: [] }, cx_prune: [],
+      _cx_key: null, cx_status: state.notStaff ? null : {}, cx_mark: null, cx_ari: nights(), cx_property_for: PROP, cx_import: { booking_ids: [] }, cx_prune: [],
       cx_setup_data: { link: { cx_property_id: P }, property: { timezone: "Asia/Kolkata" } },
       cx_links_due: [{ property_id: PROP, cx_property_id: P, push: true }],
     };
+    if (m[1] === "cx_status" && state.notStaff) return res({ message: "Only the owner or manager." }, 403);
     return res(fake[m[1]] ?? null);
   }
   const t = url.pathname.match(/\/rest\/v1\/(\w+)/)?.[1];
@@ -60,11 +61,11 @@ globalThis.fetch = (async (input: Request | URL | string, init?: RequestInit) =>
   const tables: Record<string, unknown> = {
     channex_links: state.link || { dirty_at: "2026-11-30T02:00:00Z", last_push_at: "2026-11-30T01:00:00Z" },
     properties: { timezone: "Asia/Kolkata" },
-    bookings: state.bookings || [],
-    channex_room_map: [{ bed_ids: [BED_T], cx_room_type_id: TWIN_ROOM }, { bed_ids: [BED_D], cx_room_type_id: DOUBLE_ROOM }],
+    bookings: (state.bookings || []).map((k: any) => ({ property_id: PROP, ...k })),
+        channex_room_map: [{ bed_ids: [BED_T], cx_room_type_id: TWIN_ROOM }, { bed_ids: [BED_D], cx_room_type_id: DOUBLE_ROOM }],
   };
   const v = tables[t || ""] ?? [];
-  return res(single ? v : Array.isArray(v) ? v : [v]);
+  return res(single ? (Array.isArray(v) ? (v[0] ?? null) : v) : Array.isArray(v) ? v : [v]);
 }) as typeof fetch;
 
 let handler: (req: Request) => Promise<Response>;
@@ -168,4 +169,85 @@ Deno.test("Test 11 webhook → revision imported by its Channex booking UUID and
   assertEquals(imp.length, 1);
   assertEquals(imp[0].body.p_rev.booking_id, BK); assertEquals(imp[0].body.p_rev.id, BK); assertEquals(imp[0].body.p_rev.revision_id, REV);
   assertEquals(channex.filter((c) => c.path.includes("/ack")).map((c) => c.path), [`/booking_revisions/${REV}/ack`]);
+});
+
+// ---- owner-UI sync (SHI-22): the website calls these right after the owner saves a booking, and from "Sync now"
+const BOOKING = "33333333-3333-4333-8333-333333333333";
+const LINK = { cx_property_id: P, enabled: true, dirty_at: "2026-11-30T02:00:00Z", last_push_at: "2026-11-30T01:00:00Z" };
+const changed = (extra: Record<string, unknown> = {}) => { if (state.link === undefined) state.link = LINK; return staff({ action: "booking_changed", booking_id: BOOKING, ...extra }); };
+
+Deno.test("New 1-night booking from the owner UI → ONE /availability request, only that night", async () => {
+  reset();
+  state.bookings = [{ id: BOOKING, bed_id: BED_T, check_in_at: "2027-11-21T08:30:00Z", check_out_at: "2027-11-22T05:30:00Z" }];   // 14:00 → 11:00 IST
+  const r = await (await changed()).json();
+  assertEquals(r.ok, true);
+  assertEquals(ari().length, 1);
+  assertEquals(ari()[0].path, "/availability");
+  assertEquals(ari()[0].body, { values: [{ property_id: P, room_type_id: TWIN_ROOM, date_from: "2027-11-21", date_to: "2027-11-21", availability: 7 }] });
+  assertEquals(r.task_ids.availability.length, 1);
+  assertEquals(channex.filter((c) => c.method === "DELETE").length, 0);
+});
+
+Deno.test("Booking moved +1 week → ONE /availability request covering the ORIGINAL and the NEW night", async () => {
+  reset();
+  state.bookings = [{ id: BOOKING, bed_id: BED_T, check_in_at: "2027-11-25T08:30:00Z", check_out_at: "2027-11-26T05:30:00Z" }];
+  const before = { bed_id: BED_T, check_in_at: "2027-11-18T08:30:00Z", check_out_at: "2027-11-19T05:30:00Z" };
+  await (await changed({ before })).json();
+  assertEquals(ari().length, 1);
+  assertEquals(ari()[0].body.values.map((v: any) => [v.room_type_id, v.date_from, v.date_to]), [[TWIN_ROOM, "2027-11-18", "2027-11-18"], [TWIN_ROOM, "2027-11-25", "2027-11-25"]]);
+});
+
+Deno.test("Booking moved to another room → both rooms are refreshed in the one request", async () => {
+  reset();
+  state.bookings = [{ id: BOOKING, bed_id: BED_D, check_in_at: "2027-11-21T08:30:00Z", check_out_at: "2027-11-22T05:30:00Z" }];
+  await (await changed({ before: { bed_id: BED_T, check_in_at: "2027-11-21T08:30:00Z", check_out_at: "2027-11-22T05:30:00Z" } })).json();
+  assertEquals(ari().length, 1);
+  assertEquals(new Set(ari()[0].body.values.map((v: any) => v.room_type_id)), new Set([TWIN_ROOM, DOUBLE_ROOM]));
+});
+
+Deno.test("Deleted / cancelled booking → the freed nights are pushed from `before`", async () => {
+  reset(); state.bookings = [];
+  await (await changed({ before: { bed_id: BED_T, check_in_at: "2027-11-20T08:30:00Z", check_out_at: "2027-11-22T05:30:00Z" } })).json();
+  assertEquals(ari().length, 1);
+  assertEquals(ari()[0].body.values.map((v: any) => [v.date_from, v.date_to]), [["2027-11-20", "2027-11-20"], ["2027-11-21", "2027-11-21"]]);   // 21st has different availability in the fake, so no merge
+});
+
+Deno.test("booking_changed: a person who cannot see the booking and is not owner/manager is refused (403), nothing sent", async () => {
+  reset(); state.notStaff = true; state.bookings = [];
+  const r = await changed(); assertEquals(r.status, 403); await r.text();
+  assertEquals(ari().length, 0);
+});
+
+Deno.test("booking_changed: front-desk staff who can see the booking may trigger it", async () => {
+  reset(); state.notStaff = true;
+  state.bookings = [{ id: BOOKING, bed_id: BED_T, check_in_at: "2027-11-21T08:30:00Z", check_out_at: "2027-11-22T05:30:00Z" }];
+  const r = await changed(); assertEquals(r.status, 200); await r.text();
+  assertEquals(ari().length, 1);
+});
+
+Deno.test("booking_changed on a property without Channex → skipped, nothing sent, no error", async () => {
+  reset(); state.link = null;
+  const r = await (await changed()).json();
+  assertEquals(r.ok, true); assert(r.skipped); assertEquals(ari().length, 0);
+});
+
+Deno.test("Sync now (card button, legacy `sync` action) → exactly 2 ARI requests, task IDs returned, nothing deleted", async () => {
+  reset();
+  const r = await (await staff({ action: "sync" })).json();
+  assertEquals(r.ok, true);
+  assertEquals(ari().map((c) => c.path), ["/availability", "/restrictions"]);
+  assertEquals(r.task_ids.availability.length, 1); assertEquals(r.task_ids.restrictions.length, 1);
+  assertEquals(channex.filter((c) => c.method === "DELETE").length, 0);
+  assertEquals(rpcs.filter((c) => c.path === "cx_prune").length, 0);
+});
+
+Deno.test("Sync now still pushes when pulling OTA bookings fails (it used to abort before sending anything)", async () => {
+  reset(); state.feed = [{ id: "5b1c1d7e-8f2a-4c3b-9d4e-1a2b3c4d5e6f", attributes: { booking_id: "0d4f8a2c-6b1e-4f3a-8c2d-7e9f0a1b2c3d", property_id: P, status: "new" } }];
+  const real = globalThis.fetch;
+  globalThis.fetch = ((i: Request | URL | string, init?: RequestInit) => String((i as Request).url ?? i).includes("/ack") ? Promise.resolve(res({ errors: "boom" }, 404)) : real(i, init)) as typeof fetch;
+  try {
+    const r = await (await staff({ action: "sync" })).json();
+    assertEquals(r.ok, true);
+    assertEquals(ari().map((c) => c.path), ["/availability", "/restrictions"]);
+  } finally { globalThis.fetch = real; }
 });
