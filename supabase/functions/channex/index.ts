@@ -25,8 +25,17 @@ import {
 const limiter = new AriLimiter(20, 60_000);                          // Channex: 20 ARI calls / minute / property
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const HOOK_SECRET = Deno.env.get("CHANNEX_WEBHOOK_SECRET") ?? "";
-const localDate = (tz: string, at: Date | string = new Date()) =>
-  new Intl.DateTimeFormat("en-CA", { timeZone: tz || "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(at));
+const localDate = (tz: string, at: Date | string = new Date()) => {
+  const d = new Date(at);
+  if (Number.isNaN(+d)) return "";
+  // formatToParts + en-US: always YYYY-MM-DD, even when ICU's en-CA `format()` is not ISO.
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+    timeZone: tz || "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(d).map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day}`;
+};
+const logBookingChanged = (fields: Record<string, unknown>) =>
+  console.log("channex.booking_changed", JSON.stringify(fields));
 const localHour = (tz: string) => Number(new Intl.DateTimeFormat("en-GB", { timeZone: tz || "Asia/Kolkata", hour: "2-digit", hour12: false }).format(new Date()));
 
 const URL_ = Deno.env.get("SUPABASE_URL")!;
@@ -209,9 +218,12 @@ async function pushBookingChange(propertyId: string, cxProp: string, tz: string,
     if (!st?.bed_id || !st.check_in_at || !st.check_out_at) continue;
     const room = roomOfBed.get(st.bed_id);
     if (!room) { unmapped.push(st.bed_id); continue; }
+    // localDate accepts ISO instants with Z or +00:00 (and Postgres "timestamp with time zone" text).
     for (const d of stayNights(localDate(tz, st.check_in_at), localDate(tz, st.check_out_at))) touched.add(room + "|" + d);
   }
   if (!touched.size) {
+    logBookingChanged({ property_id: propertyId, current_bed: now?.bed_id ?? null, before_bed: before?.bed_id ?? null,
+      touched_size: 0, values_len: 0, task_ids_len: 0, warnings_len: 1, outcome: "unmapped" });
     return { availability_updates: 0, task_ids: { availability: [] as string[] }, warnings: [] as string[], values: [] as unknown[],
       unmapped: true, warning: "This bed isn’t linked on the channel manager. On OTA sync, tap Update rooms, then save the booking again." };
   }
@@ -220,7 +232,12 @@ async function pushBookingChange(propertyId: string, cxProp: string, tz: string,
   for (const k of touched) { const d = k.split("|")[1]; if (d > max) max = d; }
   const days = Math.min(500, Math.max(2, Math.round((Date.parse(max + "T00:00:00Z") - Date.parse(today + "T00:00:00Z")) / 864e5) + 2));
   const r = await pushRoomNights(propertyId, cxProp, touched, days);
-  return unmapped.length ? { ...r, warning: "One of the beds isn’t in the channel-manager map. Tap Update rooms so availability counts stay exact." } : r;
+  const out = unmapped.length ? { ...r, warning: "One of the beds isn’t in the channel-manager map. Tap Update rooms so availability counts stay exact." } : r;
+  logBookingChanged({ property_id: propertyId, current_bed: now?.bed_id ?? null, before_bed: before?.bed_id ?? null,
+    touched_size: touched.size, days, values_len: Array.isArray(r.values) ? r.values.length : 0,
+    task_ids_len: r.task_ids?.availability?.length ?? 0, warnings_len: (r.warnings?.length ?? 0) + (unmapped.length ? 1 : 0),
+    outcome: (Array.isArray(r.values) && r.values.length) ? "posted" : "empty_delta" });
+  return out;
 }
 
 // Booking-driven delta: availability only, only for the nights of bookings changed since the last push (one call).
@@ -345,9 +362,17 @@ Deno.serve(async (req) => {
   }
   if (body.action === "booking_changed") {                                              // booking saved in the app → push its nights now
     try {
-      if (!isUuid(body.property_id)) return json({ error: "Invalid property." }, 400);
-      const { data: link } = await admin.from("channex_links").select("cx_property_id, enabled").eq("property_id", body.property_id).maybeSingle();
-      if (!link?.cx_property_id || !link.enabled) return json({ ok: true, skipped: "Channel manager not connected." });
+      if (!isUuid(body.property_id)) {
+        logBookingChanged({ property_id: body.property_id ?? null, booking_id: body.booking_id ?? null, outcome: "invalid_property" });
+        return json({ error: "Invalid property." }, 400);
+      }
+      const { data: link, error: linkErr } = await admin.from("channex_links").select("cx_property_id, enabled").eq("property_id", body.property_id).maybeSingle();
+      if (!link?.cx_property_id || !link.enabled) {
+        logBookingChanged({ property_id: body.property_id, booking_id: body.booking_id ?? null, link_ok: false,
+          enabled: link?.enabled ?? null, skipped_reason: "Channel manager not connected.",
+          link_error: linkErr?.message ?? null, outcome: "skipped" });
+        return json({ ok: true, skipped: "Channel manager not connected." });
+      }
       // Allowed: owner / manager of the property, or anyone who can see this booking (RLS) — front desk saves bookings too.
       const { error: notOwnerManager } = await user.rpc("cx_status", { p_property: body.property_id });
       let visible = false;
@@ -355,7 +380,11 @@ Deno.serve(async (req) => {
         const { data: seen } = await user.from("bookings").select("id").eq("id", body.booking_id).eq("property_id", body.property_id).maybeSingle();
         visible = !!seen;
       }
-      if (notOwnerManager && !visible) return json({ error: "Not allowed." }, 403);
+      if (notOwnerManager && !visible) {
+        logBookingChanged({ property_id: body.property_id, booking_id: body.booking_id ?? null, link_ok: true,
+          enabled: true, outcome: "not_allowed" });
+        return json({ error: "Not allowed." }, 403);
+      }
       let current: { bed_id: string; check_in_at: string; check_out_at: string } | null = null;   // null when the booking was deleted
       if (isUuid(body.booking_id)) {
         const { data: row } = await admin.from("bookings").select("bed_id, check_in_at, check_out_at, property_id").eq("id", body.booking_id).maybeSingle();
@@ -363,9 +392,15 @@ Deno.serve(async (req) => {
       }
       const { data: prop } = await admin.from("properties").select("timezone").eq("id", body.property_id).maybeSingle();
       const r = await pushBookingChange(body.property_id, link.cx_property_id, prop?.timezone || "Asia/Kolkata", current, body.before ?? null);
+      logBookingChanged({ property_id: body.property_id, booking_id: body.booking_id ?? null, link_ok: true, enabled: true,
+        current_bed: current?.bed_id ?? null, before_bed: body.before?.bed_id ?? null,
+        values_len: Array.isArray(r.values) ? r.values.length : 0,
+        task_ids_len: r.task_ids?.availability?.length ?? 0, warnings_len: r.warnings?.length ?? 0,
+        skipped_reason: null, outcome: ("unmapped" in r && r.unmapped) ? "unmapped" : (Array.isArray(r.values) && r.values.length ? "posted" : "empty_delta") });
       return json({ ok: true, ...r });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
+      logBookingChanged({ property_id: body.property_id ?? null, booking_id: body.booking_id ?? null, outcome: "error" });
       await admin.rpc("cx_mark", { p_property: body.property_id, p_kind: "push", p_error: msg });
       return json({ error: msg }, 400);
     }
