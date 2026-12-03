@@ -197,10 +197,20 @@ export function stayNights(checkInLocal: string, checkOutLocal: string): string[
   return out.length ? out : [checkInLocal];
 }
 
+// YYYY-MM-DD from a night date that may arrive as a Date or an ISO timestamp.
+export function nightDate(v: unknown): string {
+  const s = typeof v === "string" ? v
+    : (v instanceof Date && !Number.isNaN(+v) ? v.toISOString() : String(v ?? ""));
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : "";
+}
+
 // Availability delta for the room nights touched by changed bookings ("<room_type_id>|<YYYY-MM-DD>"):
 // one call, merged ranges, only those rooms and nights — nothing else is re-sent.
 export function availabilityDelta(propertyId: string, nights: Night[], touched: Set<string>) {
-  return fullSyncValues(propertyId, nights.filter((n) => touched.has(n.room_type_id + "|" + n.date))).availability;
+  const keys = new Set([...touched].map((k) => k.toLowerCase()));
+  const matched = nights.filter((n) => keys.has(`${String(n.room_type_id).toLowerCase()}|${nightDate(n.date)}`));
+  return fullSyncValues(propertyId, matched).availability;
 }
 
 // Task IDs Channex returns: { data: [{ id, type: "task" }] } (or a single object).

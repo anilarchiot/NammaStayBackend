@@ -145,9 +145,10 @@ async function nightsFor(propertyId: string, cxProp: string, days = 500) {
   if (error) throw new Error(error.message);
   // Rooms mapped to a different / deleted Channex property make Channex answer "Not found room_type": send only what exists there.
   const { rooms, plans } = await channexPlans(cxProp);
-  const roomIds = new Set(rooms.map((r: { id: string }) => r.id));
-  const planIds = new Set(plans.map((p: { id: string }) => p.id));
-  const nights = ((data || []) as Night[]).filter((n) => roomIds.has(n.room_type_id) && planIds.has(n.rate_plan_id));
+  const roomIds = new Set(rooms.map((r: { id: string }) => String(r.id || "").toLowerCase()));
+  const planIds = new Set(plans.map((p: { id: string }) => String(p.id || "").toLowerCase()));
+  const nights = ((data || []) as Night[]).filter((n) =>
+    roomIds.has(String(n.room_type_id || "").toLowerCase()) && planIds.has(String(n.rate_plan_id || "").toLowerCase()));
   if (!nights.length && (data || []).length) {
     throw new Error("None of your NammaStay rooms are linked to room types in this Channex property. Tap “Update rooms”, or use the Channex screen for rates and availability.");
   }
@@ -170,10 +171,24 @@ async function push(propertyId: string, cxProp: string, opts: { prune?: boolean 
 // ONE availability call for the given room nights ("<cx_room_type_id>|<YYYY-MM-DD>"): current values from cx_ari, nothing else.
 async function pushRoomNights(propertyId: string, cxProp: string, touched: Set<string>, days = 500) {
   if (!touched.size) return { availability_updates: 0, task_ids: { availability: [] as string[] }, warnings: [] as string[], values: [] as unknown[] };
-  const values = availabilityDelta(cxProp, await nightsFor(propertyId, cxProp, days), touched);
+  let values = availabilityDelta(cxProp, await nightsFor(propertyId, cxProp, days), touched);
+  const fallbackNote = "Posted from the full availability calendar after the first lookup missed these nights.";
+  if (!values.length) {
+    // Retry once without the Channex room/plan filter — the booking's night (e.g. Twin Room) may still be in cx_ari.
+    const { data, error } = await admin.rpc("cx_ari", { p_property: propertyId, p_days: 500 });
+    if (error) throw new Error(error.message);
+    values = availabilityDelta(cxProp, (data || []) as Night[], touched);
+    if (values.length) {
+      const a = await post("/availability", values, cxProp);
+      const warnings = [fallbackNote, ...a.warnings];
+      await admin.rpc("cx_mark", { p_property: propertyId, p_kind: "push", p_error: warnText(warnings) });
+      return { availability_updates: values.length, task_ids: { availability: a.task_ids }, warnings, values };
+    }
+  }
   if (!values.length) {                                          // keys didn't match cx_ari (shouldn't happen) — don't pretend we posted
+    const warning = "The changed nights were not in the availability window. Tap Sync now on OTA sync.";
     return { availability_updates: 0, task_ids: { availability: [] as string[] },
-      warnings: ["The changed nights were not in the availability window. Tap Sync now on OTA sync."], values: [] as unknown[] };
+      warnings: [warning], warning, values: [] as unknown[] };
   }
   const a = await post("/availability", values, cxProp);
   await admin.rpc("cx_mark", { p_property: propertyId, p_kind: "push", p_error: warnText(a.warnings) });

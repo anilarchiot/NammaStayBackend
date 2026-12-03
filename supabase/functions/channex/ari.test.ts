@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   AriLimiter, addDays, availabilityDelta, availabilityValues, clampToHorizon, fullSyncValues, isUuidV4, minorToRate,
-  responseWarnings, restrictionValues, retryDelayMs, revisionForImport, stayNights, taskIds, type Night,
+  nightDate, responseWarnings, restrictionValues, retryDelayMs, revisionForImport, stayNights, taskIds, type Night,
 } from "./ari.ts";
 
 const P = "f3c19b7b-3082-41e4-aae0-1c73140e0b96";          // Test Property - NammaStay (staging)
@@ -198,6 +198,19 @@ test("Test 9 · from a booking: only the booked room nights are sent (Twin 8→7
     ...stayNights("2027-11-25", "2027-11-26").map((d) => DOUBLE_ROOM + "|" + d)]);
   assert.deepEqual(availabilityDelta(P, nights, touched), [A(DOUBLE_ROOM, "2027-11-25", "2027-11-25", 0), A(TWIN_ROOM, "2027-11-21", "2027-11-21", 7)]);
   assert.deepEqual(stayNights("2027-11-10", "2027-11-13"), ["2027-11-10", "2027-11-11", "2027-11-12"]);
+});
+
+test("availabilityDelta: exact YYYY-MM-DD still matches, a date with a time suffix matches, and room ids match case-insensitively", () => {
+  const night = (room_type_id: string, date: string): Night =>
+    ({ room_type_id, rate_plan_id: TWIN_BAR, date, availability: 7, rate: 10000, min_stay: 1 });
+  const TWIN_UPPER = TWIN_ROOM.toUpperCase();
+  const touchedExact = new Set([TWIN_ROOM + "|2027-04-14"]);
+  const touchedLower = new Set([TWIN_ROOM.toLowerCase() + "|2027-04-14"]);
+  assert.equal(nightDate("2027-04-14"), "2027-04-14");
+  assert.equal(nightDate("2027-04-14T00:00:00.000Z"), "2027-04-14");
+  assert.deepEqual(availabilityDelta(P, [night(TWIN_ROOM, "2027-04-14")], touchedExact), [A(TWIN_ROOM, "2027-04-14", "2027-04-14", 7)]);
+  assert.deepEqual(availabilityDelta(P, [night(TWIN_ROOM, "2027-04-14T00:00:00.000Z")], touchedExact), [A(TWIN_ROOM, "2027-04-14T00:00:00.000Z", "2027-04-14T00:00:00.000Z", 7)]);
+  assert.deepEqual(availabilityDelta(P, [night(TWIN_UPPER, "2027-04-14")], touchedLower), [A(TWIN_UPPER, "2027-04-14", "2027-04-14", 7)]);
 });
 
 // ------------------------------------------------------------------ Test 10 · Multiple date availability
